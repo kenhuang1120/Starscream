@@ -36,6 +36,12 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
     private var delegate: TransportEventClient?
     private let workQueue = DispatchQueue(label: "com.vluxe.starscream.websocket", attributes: [])
     private let accessQueue = DispatchQueue(label: "com.vluxe.starscream.access", attributes: .concurrent)
+    /// 保護 `inputStream`／`outputStream`：disconnect 會從 writeQueue、keepAliveQueue、stream 回呼等不同執行緒呼叫，
+    /// 讀寫沒有同步時會重複釋放（CFRelease／CFRetain 閃退）。只在取出、替換時短暫持有，不可以在持有時呼叫 stream 或 delegate。
+    private let streamLock = NSLock()
+    /// 「寫一次」與「拆除」互斥：`CFWriteStreamWrite` 等可寫空間時 stream 被關掉，會永遠停在裡面。
+    /// `write` 只在有空間時才寫，持有的時間很短。
+    private let writeLock = NSLock()
     private var inputStream: InputStream?
     private var outputStream: OutputStream?
     private var _isOpen = false
@@ -91,9 +97,46 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
     }
     
     deinit {
-        inputStream?.delegate = nil
-        outputStream?.delegate = nil
+        let input = inputStream
+        let output = outputStream
+        input?.delegate = nil
+        output?.delegate = nil
         delegate = nil
+        if input != nil || output != nil {
+            workQueue.async { FoundationTransport.tearDown(input, output) }
+        }
+    }
+
+    private func currentStreams() -> (input: InputStream?, output: OutputStream?) {
+        streamLock.lock()
+        defer { streamLock.unlock() }
+        return (inputStream, outputStream)
+    }
+
+    /// 換掉目前的 stream，回傳原本的；同時呼叫時只有一方拿得到，不會拆兩次。
+    @discardableResult
+    private func exchangeStreams(_ input: InputStream?, _ output: OutputStream?) -> (input: InputStream?, output: OutputStream?) {
+        streamLock.lock()
+        defer { streamLock.unlock() }
+        let old = (inputStream, outputStream)
+        inputStream = input
+        outputStream = output
+        return old
+    }
+
+    /// 只能在 stream 排程的 queue（`workQueue`）上呼叫：CFStream 的回呼也在這條 queue 送出，
+    /// 在別的執行緒解除排程、關閉會跟正在送出的回呼相撞。
+    private static func tearDown(_ input: InputStream?, _ output: OutputStream?) {
+        if let stream = input {
+            stream.delegate = nil
+            CFReadStreamSetDispatchQueue(stream, nil)
+            stream.close()
+        }
+        if let stream = output {
+            stream.delegate = nil
+            CFWriteStreamSetDispatchQueue(stream, nil)
+            stream.close()
+        }
     }
     
     public func connect(url: URL, timeout: Double = 10, certificatePinning: CertificatePinning? = nil) {
@@ -108,9 +151,10 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
         var writeStream: Unmanaged<CFWriteStream>?
         let h = parts.host as NSString
         CFStreamCreatePairWithSocketToHost(nil, h, UInt32(parts.port), &readStream, &writeStream)
-        inputStream = readStream?.takeRetainedValue()
-        outputStream = writeStream?.takeRetainedValue()
-        guard let inStream = inputStream, let outStream = outputStream else {
+        let newInput: InputStream? = readStream?.takeRetainedValue()
+        let newOutput: OutputStream? = writeStream?.takeRetainedValue()
+        exchangeStreams(newInput, newOutput)
+        guard let inStream = newInput, let outStream = newOutput else {
                 return
         }
         inStream.delegate = self
@@ -165,22 +209,20 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
         })
     }
     
+    /// 可以從任何執行緒呼叫。立刻不再收送，實際的拆除排到 `workQueue`；
+    /// 用 async 而不是 sync：`workQueue` 可能正停在憑證確認（等使用者按對話框），主執行緒等它會卡死。
     public func disconnect() {
-        if let stream = inputStream {
-            stream.delegate = nil
-            CFReadStreamSetDispatchQueue(stream, nil)
-            stream.close()
-        }
-        if let stream = outputStream {
-            stream.delegate = nil
-            CFWriteStreamSetDispatchQueue(stream, nil)
-            stream.close()
-        }
+        let old = exchangeStreams(nil, nil)
         isOpen = false
         didSignalConnected = false
         didFailTrust = false
-        outputStream = nil
-        inputStream = nil
+        guard old.input != nil || old.output != nil else { return }
+        // 刻意抓住 self：拆除之前 stream 的 delegate 還指著它
+        workQueue.async {
+            self.writeLock.lock()
+            defer { self.writeLock.unlock() }
+            FoundationTransport.tearDown(old.input, old.output)
+        }
     }
     
     public func register(delegate: TransportEventClient?) {
@@ -188,7 +230,7 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
     }
     
     public func write(data: Data, completion: @escaping ((Error?) -> ())) {
-        guard let outStream = outputStream else {
+        guard let outStream = currentStreams().output else {
             completion(FoundationTransportError.invalidOutputStream)
             return
         }
@@ -198,8 +240,7 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
             var total = 0
             let deadline = Date().addingTimeInterval(FoundationTransport.writeTimeout)
             while total < data.count {
-                let written = outStream.write(buffer.baseAddress! + total, maxLength: data.count - total)
-                if written < 0 {
+                guard let written = writeOnce(outStream, buffer.baseAddress! + total, data.count - total) else {
                     completion(FoundationTransportError.invalidOutputStream)
                     return
                 }
@@ -219,11 +260,26 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
         }
     }
     
+    /// 有空間才寫一次。
+    /// - returns: 寫出的長度；0 是暫時沒有空間；nil 是不能再寫（已經 disconnect、換了新的連線、關閉或出錯）。
+    private func writeOnce(_ stream: OutputStream, _ pointer: UnsafePointer<UInt8>, _ length: Int) -> Int? {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard currentStreams().output === stream else { return nil }
+        switch stream.streamStatus {
+        case .atEnd, .closed, .error: return nil
+        default: break
+        }
+        guard stream.hasSpaceAvailable else { return 0 }
+        let written = stream.write(pointer, maxLength: length)
+        return written < 0 ? nil : written
+    }
+
     private func getSecurityData() -> (SecTrust?, String?) {
         #if os(watchOS)
         return (nil, nil)
         #else
-        guard let outputStream = outputStream else {
+        guard let outputStream = currentStreams().output else {
             return (nil, nil)
         }
         
@@ -288,7 +344,7 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
     }
 
     private func read() {
-        guard let stream = inputStream else { return }
+        guard let stream = currentStreams().input else { return }
         
         // 先前用 NSMutableData(capacity:) 取 bytes 指標再寫入 4096 bytes，
         // capacity 只是預留容量、length 仍是 0，屬於越界寫入的未定義行為。
@@ -358,6 +414,9 @@ public class FoundationTransport: NSObject, Transport, StreamDelegate {
     }
 
     open func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
+        let (inputStream, outputStream) = currentStreams()
+        // 已經 disconnect、還沒輪到拆除的舊 stream：事件一律不理（以前 disconnect 之後就沒有 delegate 了）
+        guard aStream === inputStream || aStream === outputStream else { return }
         switch eventCode {
         case .hasBytesAvailable:
             if aStream == inputStream {
